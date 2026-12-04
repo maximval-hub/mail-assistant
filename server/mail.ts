@@ -4,6 +4,7 @@ import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import { simpleParser } from "mailparser";
 import { randomUUID } from "node:crypto";
+import type { StoredFile } from "./uploads";
 
 export type UnipileConfig = { dsn: string; apiKey: string; accounts: Record<string, string> };
 export type MailConfig = {
@@ -49,7 +50,7 @@ export type MessageBody = Summary & {
   cc: string; inReplyTo: string | null; references: string[]; text: string; truncated: boolean;
   attachments: { filename: string | null; contentType: string; size: number }[];
 };
-export type Outgoing = { to: string[]; cc: string[]; subject: string; text: string; inReplyTo?: string; from?: string };
+export type Outgoing = { to: string[]; cc: string[]; subject: string; text: string; inReplyTo?: string; from?: string; bcc?: string[]; attachments?: StoredFile[] };
 export type Folder = { path: string; specialUse: string | null; messages: number | null; unseen: number | null };
 
 export interface MailBackend {
@@ -61,6 +62,12 @@ export interface MailBackend {
   trash(folder: string, uid: number): Promise<{ trashFolder: string; uid: number | null } | null>;
   /** Moves one message to an existing folder. null = message not found. Throws UNKNOWN_FOLDER / SAME_FOLDER. */
   move(folder: string, uid: number, target: string): Promise<{ targetFolder: string; uid: number | null } | null>;
+  /** One attachment by its position in read(). null = no such message or attachment. */
+  attachment(folder: string, uid: number, index: number): Promise<{ name: string; mime: string; data: Buffer } | null>;
+  /** Moves several messages in one connection. Reports which uids were not found. */
+  moveMany(folder: string, uids: number[], target: string): Promise<{ targetFolder: string; moved: { uid: number; newUid: number | null }[]; notFound: number[] }>;
+  setFlags(folder: string, uids: number[], f: { seen?: boolean; flagged?: boolean }): Promise<{ updated: number[]; notFound: number[] }>;
+  createFolder(path: string): Promise<{ path: string; created: boolean }>;
   send(m: Outgoing): Promise<{ messageId: string; accepted: string[]; rejected: string[]; savedToSent: boolean; via?: string }>;
 }
 
@@ -150,16 +157,78 @@ export class ImapSmtpBackend implements MailBackend {
     });
   }
 
+  async attachment(folder: string, uid: number, index: number) {
+    return this.withImap(async c => {
+      const lock = await c.getMailboxLock(folder, { readOnly: true });
+      try {
+        const m = await c.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+        if (!m || !m.source) return null;
+        const a = (await simpleParser(m.source)).attachments[index];
+        return a ? { name: a.filename ?? `attachment-${index}`, mime: a.contentType, data: a.content } : null;
+      } finally { lock.release(); }
+    });
+  }
+
+  private async present(c: ImapFlow, uids: number[]) {
+    const found = new Set(((await c.search({ uid: uids.join(",") }, { uid: true })) || []) as number[]);
+    return { here: uids.filter(u => found.has(u)), notFound: uids.filter(u => !found.has(u)) };
+  }
+
+  async moveMany(folder: string, uids: number[], target: string) {
+    return this.withImap(async c => {
+      const dest = (await c.list()).find(f => f.path === target && !f.flags?.has("\\Noselect"));
+      if (!dest) throw new Error("UNKNOWN_FOLDER");
+      if (dest.path === folder) throw new Error("SAME_FOLDER");
+      const lock = await c.getMailboxLock(folder);
+      try {
+        const { here, notFound } = await this.present(c, uids);
+        if (!here.length) return { targetFolder: dest.path, moved: [], notFound };
+        const r = await c.messageMove(here.join(","), dest.path, { uid: true });
+        if (!r) throw new Error("MOVE_FAILED");
+        return { targetFolder: dest.path, moved: here.map(uid => ({ uid, newUid: r.uidMap?.get(uid) ?? null })), notFound };
+      } finally { lock.release(); }
+    });
+  }
+
+  async setFlags(folder: string, uids: number[], f: { seen?: boolean; flagged?: boolean }) {
+    return this.withImap(async c => {
+      const lock = await c.getMailboxLock(folder);
+      try {
+        const { here, notFound } = await this.present(c, uids);
+        if (here.length) {
+          for (const [flag, on] of [["\\Seen", f.seen], ["\\Flagged", f.flagged]] as const) {
+            if (on === undefined) continue;
+            const ok = on ? await c.messageFlagsAdd(here.join(","), [flag], { uid: true }) : await c.messageFlagsRemove(here.join(","), [flag], { uid: true });
+            if (!ok) throw new Error("FLAG_UPDATE_FAILED");
+          }
+        }
+        return { updated: here, notFound };
+      } finally { lock.release(); }
+    });
+  }
+
+  async createFolder(path: string) {
+    return this.withImap(async c => {
+      const r = await c.mailboxCreate(path);
+      return { path: r.path, created: !!r.created };
+    });
+  }
+
   private mailOptions(m: Outgoing, messageId: string) {
     return {
       from: m.from ? (this.cfg.senderNames?.[m.from] ? { name: this.cfg.senderNames[m.from], address: m.from } : m.from) : this.cfg.from, to: m.to, cc: m.cc.length ? m.cc : undefined, subject: m.subject, text: m.text,
       messageId, date: new Date(),
+      ...(m.bcc?.length ? { bcc: m.bcc } : {}),
+      ...(m.attachments?.length ? { attachments: m.attachments.map(a => ({ filename: a.name, content: a.data, contentType: a.mime })) } : {}),
       ...(m.inReplyTo ? { inReplyTo: m.inReplyTo, references: m.inReplyTo } : {}),
     };
   }
   private raw(opts: any): Promise<Buffer> {
-    return new Promise((resolve, reject) =>
-      new MailComposer(opts).compile().build((e: Error | null, b: Buffer) => (e ? reject(e) : resolve(b))));
+    return new Promise((resolve, reject) => {
+      const node = new MailComposer(opts).compile();
+      (node as any).keepBcc = true; // the owner's Drafts/Sent copy keeps Bcc
+      node.build((e: Error | null, b: Buffer) => (e ? reject(e) : resolve(b)));
+    });
   }
   private newMessageId(from: string = this.cfg.from) {
     const domain = from.match(/@([^>\s]+)/)?.[1] ?? "localhost";
@@ -215,13 +284,28 @@ export class ImapSmtpBackend implements MailBackend {
     const u = this.cfg.unipile!;
     const base = /^https?:\/\//.test(u.dsn) ? u.dsn : `https://${u.dsn}`;
     const person = (identifier: string) => ({ identifier });
+    const from = m.from ? { identifier: m.from, ...(this.cfg.senderNames?.[m.from] ? { display_name: this.cfg.senderNames[m.from] } : {}) } : undefined;
+    const people = {
+      ...(from ? { from } : {}), to: m.to.map(person), ...(m.cc.length ? { cc: m.cc.map(person) } : {}),
+      ...(m.bcc?.length ? { bcc: m.bcc.map(person) } : {}),
+    };
+    const html = `<div style="white-space:pre-wrap">${escapeHtml(m.text)}</div>`;
+    const headers: Record<string, string> = { "X-API-KEY": u.apiKey, Accept: "application/json" };
+    let payload: string | FormData;
+    if (m.attachments?.length) {
+      // fetch sets the multipart Content-Type itself, including the boundary.
+      payload = new FormData();
+      payload.append("account_id", accountId);
+      payload.append("subject", m.subject);
+      payload.append("body", html);
+      for (const [k, v] of Object.entries(people)) payload.append(k, JSON.stringify(v));
+      for (const a of m.attachments) payload.append("attachments", new Blob([new Uint8Array(a.data)], { type: a.mime }), a.name);
+    } else {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify({ account_id: accountId, ...people, subject: m.subject, body: html });
+    }
     const r = await fetch(`${base.replace(/\/+$/, "")}/api/v1/emails`, {
-      method: "POST", signal: AbortSignal.timeout(30_000),
-      headers: { "X-API-KEY": u.apiKey, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        account_id: accountId, ...(m.from ? { from: { identifier: m.from, ...(this.cfg.senderNames?.[m.from] ? { display_name: this.cfg.senderNames[m.from] } : {}) } } : {}), to: m.to.map(person), ...(m.cc.length ? { cc: m.cc.map(person) } : {}),
-        subject: m.subject, body: `<div style="white-space:pre-wrap">${escapeHtml(m.text)}</div>`,
-      }),
+      method: "POST", signal: AbortSignal.timeout(m.attachments?.length ? 120_000 : 30_000), headers, body: payload,
     });
     if (!r.ok) {
       // Status and Unipile's error text only (no keys, no message content), so a failed send can be diagnosed from the Render logs.
@@ -230,7 +314,7 @@ export class ImapSmtpBackend implements MailBackend {
       throw new Error(`UNIPILE_${r.status}`);
     }
     const j: any = await r.json().catch(() => ({}));
-    return { messageId: String(j.email_id ?? j.tracking_id ?? j.id ?? ""), accepted: [...m.to, ...m.cc], rejected: [] as string[], savedToSent: false, via: "unipile" };
+    return { messageId: String(j.provider_id ?? j.email_id ?? j.tracking_id ?? j.id ?? ""), accepted: [...m.to, ...m.cc, ...(m.bcc ?? [])], rejected: [] as string[], savedToSent: false, via: "unipile" };
   }
 
   async send(m: Outgoing) {
@@ -240,7 +324,7 @@ export class ImapSmtpBackend implements MailBackend {
     const opts = this.mailOptions(m, messageId);
     const transport = nodemailer.createTransport({
       host: this.cfg.smtpHost, port: this.cfg.smtpPort, secure: this.cfg.smtpPort === 465,
-      auth: { user: this.cfg.user, pass: this.cfg.pass }, connectionTimeout: 15_000, socketTimeout: 30_000,
+      auth: { user: this.cfg.user, pass: this.cfg.pass }, connectionTimeout: 15_000, socketTimeout: m.attachments?.length ? 120_000 : 30_000,
     });
     const info = await transport.sendMail(opts);
     // The message has left. Failing to file the Sent copy must never look like a failed send.
