@@ -8,7 +8,7 @@ const TOKEN = "t".repeat(40);
 const env = (o: Record<string, string> = {}) => ({ MCP_API_TOKEN: TOKEN, MAIL_USER: "me@example.com", MAIL_PASS: "p".repeat(20), ...o }) as NodeJS.ProcessEnv;
 
 function fake() {
-  const calls = { send: 0, draft: 0, trash: [] as any[], move: [] as any[], search: [] as any[], read: [] as any[] };
+  const calls = { sent: [] as Outgoing[], send: 0, draft: 0, trash: [] as any[], move: [] as any[], search: [] as any[], read: [] as any[] };
   let failSend = false;
   const backend: MailBackend = {
     async folders() { return [{ path: "INBOX", specialUse: null, messages: 3, unseen: 1 }]; },
@@ -27,7 +27,14 @@ function fake() {
       if (target === folder) throw new Error("SAME_FOLDER");
       return uid === 7 ? { targetFolder: target, uid: 51 } : null;
     },
-    async send(_m: Outgoing) { calls.send++; if (failSend) throw new Error("boom smtp.secret.host"); return { messageId: "<x@example.com>", accepted: ["a@b.c"], rejected: [], savedToSent: true }; },
+    async attachment(_folder, uid, index) { return uid === 7 && index === 0 ? { name: "bill.pdf", mime: "application/pdf", data: Buffer.from("%PDF-1.4 test") } : null; },
+    async moveMany(folder, uids, target) {
+      if (target === folder) throw new Error("SAME_FOLDER");
+      return { targetFolder: target, moved: uids.filter(u => u === 7).map(uid => ({ uid, newUid: 51 })), notFound: uids.filter(u => u !== 7) };
+    },
+    async setFlags(_folder, uids) { return { updated: uids, notFound: [] }; },
+    async createFolder(path) { return { path, created: true }; },
+    async send(_m: Outgoing) { calls.send++; calls.sent.push(_m); if (failSend) throw new Error("boom smtp.secret.host"); return { messageId: "<x@example.com>", accepted: ["a@b.c"], rejected: [], savedToSent: true }; },
   };
   return { backend, calls, failNext: () => { failSend = true; } };
 }
@@ -72,7 +79,8 @@ test("send_message is not exposed unless MAIL_SENDING_ENABLED=true", async () =>
   const on = await boot(env({ MAIL_SENDING_ENABLED: "true" }));
   try {
     const names = (r: any) => r.json.result.tools.map((x: any) => x.name);
-    assert.deepEqual(names(await off.rpc("tools/list")), ["get_access", "list_folders", "search_messages", "read_message", "create_draft", "trash_message", "move_message"]);
+    assert.deepEqual(names(await off.rpc("tools/list")), ["get_access", "list_folders", "search_messages", "read_message", "create_draft", "trash_message", "move_message",
+      "download_attachment", "prepare_attachment", "request_upload_link", "get_uploads", "move_messages", "mark_messages", "create_folder"]);
     assert.ok(names(await on.rpc("tools/list")).includes("send_message"));
     assert.equal((await off.call("send_message", { ...msg, digest: "a".repeat(64), userRequestId: "u1" })).body.error, "UNKNOWN_TOOL");
     assert.equal(off.calls.send, 0);
@@ -194,4 +202,66 @@ test("move_message moves to an existing folder, reports missing messages and bad
     assert.equal((await t.call("move_message", { uid: 7 })).body.error, "INVALID_TARGET");
     assert.equal((await t.call("move_message", { uid: 0, target: "IT" })).body.error, "INVALID_UID");
   } finally { t.close(); }
+});
+
+test("attachments: upload link, draft digest binds files and bcc, send carries the bytes", async () => {
+  const t = await boot(env({ MAIL_SENDING_ENABLED: "true", PUBLIC_URL: "https://mail.example.test/" }));
+  try {
+    const link = (await t.call("request_upload_link")).body;
+    assert.ok(link.url.startsWith("https://mail.example.test/upload/"));
+    const path = new URL(link.url).pathname;
+    assert.equal((await fetch(t.base + path)).status, 200);
+    const up = (name: string, body: string, p = path) => fetch(t.base + p, { method: "POST", body, headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(name) } });
+    assert.equal((await up("счёт.pdf", "%PDF one")).status, 201);
+    assert.equal((await up("run.exe", "MZ")).status, 400);
+    assert.equal((await up("a.pdf", "x", "/upload/nope")).status, 404);
+    const [file] = (await t.call("get_uploads", { linkId: link.linkId })).body.files;
+    assert.deepEqual([file.name, file.mime, file.size], ["счёт.pdf", "application/pdf", 8]);
+    const full = { ...msg, bcc: ["h@b.c"], attachments: [file.uploadId] };
+    const d = (await t.call("create_draft", full)).body;
+    assert.equal(d.attachments[0].sha256, file.sha256); assert.equal(d.attachments[0].data, undefined);
+    assert.equal((await t.call("send_message", { ...msg, digest: d.digest, userRequestId: "f1" })).body.status, 409);
+    assert.equal(t.calls.send, 0);
+    assert.equal((await t.call("send_message", { ...full, digest: d.digest, userRequestId: "f2" })).body.state, "sent");
+    assert.equal(t.calls.sent[0].attachments![0].data.toString(), "%PDF one");
+    assert.equal((await t.call("create_draft", { ...msg, attachments: ["missing"] })).body.error, "UPLOAD_NOT_FOUND");
+  } finally { t.close(); }
+});
+
+test("prepare_attachment (mailbox, base64), download_attachment, batch move, flags, folders", async () => {
+  const t = await boot(env());
+  try {
+    assert.equal((await t.call("prepare_attachment", { uid: 7, index: 0 })).body.name, "bill.pdf");
+    const big = Buffer.alloc(200_000, 1).toString("base64"); // larger than the old 64kb body limit
+    assert.equal((await t.call("prepare_attachment", { fileName: "a.txt", contentBase64: big })).body.size, 200_000);
+    assert.equal((await t.call("prepare_attachment", { fileName: "a.txt", contentBase64: big, uid: 7, index: 0 })).body.error, "GIVE_ONE_SOURCE");
+    assert.equal((await t.call("prepare_attachment", { fileName: "../a.pdf", contentBase64: "aGk=" })).body.error, "INVALID_FILE_NAME");
+    const dl = await t.rpc("tools/call", { name: "download_attachment", arguments: { uid: 7, index: 0 } });
+    assert.equal(dl.json.result.content[1].type, "resource");
+    assert.deepEqual((await t.call("move_messages", { uids: [7, 9], target: "Trash" })).body, { targetFolder: "Trash", moved: [{ uid: 7, newUid: 51 }], notFound: [9] });
+    assert.equal((await t.call("move_messages", { uids: [], target: "Trash" })).body.error, "INVALID_UIDS");
+    assert.deepEqual((await t.call("mark_messages", { uids: [7], seen: true })).body.updated, [7]);
+    assert.equal((await t.call("mark_messages", { uids: [7] })).body.error, "NOTHING_TO_CHANGE");
+    assert.equal((await t.call("create_folder", { path: "IT" })).body.created, true);
+    assert.equal((await t.call("request_upload_link")).body.error, "PUBLIC_URL_NOT_SET");
+  } finally { t.close(); }
+});
+
+test("Unipile with attachments posts multipart without a hand-set Content-Type", async () => {
+  const { ImapSmtpBackend } = await import("../server/mail");
+  const { checkFile } = await import("../server/uploads");
+  let seen: any;
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (_url: any, init: any) => { seen = init; return new Response(JSON.stringify({ provider_id: "p1" }), { status: 201 }); }) as any;
+  try {
+    const b = new ImapSmtpBackend({ user: "u", pass: "p", from: "me@example.com", imapHost: "h", imapPort: 993, smtpHost: "h", smtpPort: 465,
+      unipile: { dsn: "api1.unipile.com:13301", apiKey: "K", accounts: { "natanh@runbox.com": "acc_123456" } } });
+    const r = await b.send({ to: ["a@b.c"], cc: [], subject: "@S", text: "<hi", from: "natanh@runbox.com", attachments: [checkFile("a.pdf", Buffer.from("%PDF"))] });
+    assert.equal(r.messageId, "p1");
+    assert.equal(seen.headers["Content-Type"], undefined);
+    const form = seen.body as FormData;
+    assert.deepEqual([form.get("account_id"), form.get("subject")], ["acc_123456", "@S"]);
+    assert.deepEqual(JSON.parse(form.get("to") as string), [{ identifier: "a@b.c" }]);
+    assert.equal((form.get("attachments") as File).name, "a.pdf");
+  } finally { globalThis.fetch = real; }
 });

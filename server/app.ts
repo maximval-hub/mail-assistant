@@ -17,7 +17,6 @@ export function createApp(env: NodeJS.ProcessEnv, backend: MailBackend) {
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   app.use(helmet());
-  app.use(express.json({ limit: "64kb" }));
   // Health check touches nothing external: a mail-provider outage must not restart the service.
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   const ctx = setupMcp(app, env, backend, settingsFromEnv(env));
