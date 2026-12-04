@@ -68,6 +68,8 @@ export interface MailBackend {
   moveMany(folder: string, uids: number[], target: string): Promise<{ targetFolder: string; moved: { uid: number; newUid: number | null }[]; notFound: number[] }>;
   setFlags(folder: string, uids: number[], f: { seen?: boolean; flagged?: boolean }): Promise<{ updated: number[]; notFound: number[] }>;
   createFolder(path: string): Promise<{ path: string; created: boolean }>;
+  /** Deletes a folder only if it holds no messages and no subfolders and is not a system folder. null = no such folder. */
+  deleteFolder(path: string): Promise<{ path: string } | null>;
   send(m: Outgoing): Promise<{ messageId: string; accepted: string[]; rejected: string[]; savedToSent: boolean; via?: string }>;
 }
 
@@ -211,6 +213,23 @@ export class ImapSmtpBackend implements MailBackend {
     return this.withImap(async c => {
       const r = await c.mailboxCreate(path);
       return { path: r.path, created: !!r.created };
+    });
+  }
+
+  async deleteFolder(path: string) {
+    return this.withImap(async c => {
+      const list = await c.list();
+      const f = list.find(x => x.path === path);
+      if (!f) return null;
+      const system = ["inbox", "sent", "sent items", "sent messages", "drafts", "draft", "trash", "deleted items", "deleted messages", "deleted", "archive", "spam", "junk"];
+      if (f.specialUse || system.includes(f.path.toLowerCase())) throw new Error("SYSTEM_FOLDER");
+      if (list.some(x => x.path.startsWith(f.path + f.delimiter))) throw new Error("FOLDER_HAS_SUBFOLDERS");
+      // Ask the server for this folder's count now; if it cannot say, do not delete.
+      const status = await c.status(f.path, { messages: true }).catch(() => null);
+      if (!status || typeof status.messages !== "number") throw new Error("FOLDER_STATUS_UNKNOWN");
+      if (status.messages > 0) throw new Error("FOLDER_NOT_EMPTY");
+      await c.mailboxDelete(f.path);
+      return { path: f.path };
     });
   }
 
