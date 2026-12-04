@@ -271,6 +271,22 @@ export function mcpTools(sendingExposed: boolean): Tool[] {
         if (!path || !path.trim() || /[\x00-\x1f%*]/.test(path)) return bad("INVALID_PATH");
         return { status: 200, body: await backend.createFolder(path) };
       } },
+    { name: "delete_folder", title: "Delete an empty mail folder",
+      description: "Permanently removes one folder, only if it has no messages and no subfolders and is not a system folder (Inbox, Sent, Drafts, Trash, Archive, Spam). Use the exact path from list_folders. Only call when the user asked to delete this folder.",
+      inputSchema: obj({ path: { type: "string", minLength: 1, maxLength: 200 } }, ["path"]),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      run: async (a, { backend }) => {
+        const path = text(a.path, 200);
+        if (!path || /[\x00-\x1f%*]/.test(path)) return bad("INVALID_PATH");
+        try {
+          const r = await backend.deleteFolder(path);
+          return r ? { status: 200, body: { deleted: true, ...r } } : { status: 404, body: { error: "FOLDER_NOT_FOUND" } };
+        } catch (e) {
+          const m = e instanceof Error ? e.message : "";
+          if (["SYSTEM_FOLDER", "FOLDER_HAS_SUBFOLDERS", "FOLDER_STATUS_UNKNOWN", "FOLDER_NOT_EMPTY"].includes(m)) return bad(m);
+          throw e;
+        }
+      } },
   ];
   if (sendingExposed) tools.push({
     name: "send_message", title: "Send an email",

@@ -6,7 +6,7 @@ Personal IMAP/SMTP mailbox exposed to Claude as a remote MCP server (custom conn
 - Read: `get_access`, `list_folders`, `search_messages`, `read_message` (does not mark as read), `download_attachment`.
 - Write: `create_draft` (saves to Drafts, sends nothing), and `send_message` only when `MAIL_SENDING_ENABLED=true`. Both take `cc`, `bcc` and `attachments`.
 - Files: `prepare_attachment` (from a message in the mailbox, or base64 up to 5 MB), `request_upload_link` + `get_uploads` (upload from a phone or computer).
-- Organise: `trash_message`, `move_message`, `move_messages` (up to 100), `mark_messages` (read/unread, starred), `create_folder`. Nothing is deleted permanently.
+- Organise: `trash_message`, `move_message`, `move_messages` (up to 100), `mark_messages` (read/unread, starred), `create_folder`, `delete_folder` (empty folders only; never a system folder or one with subfolders). Messages are never deleted permanently.
 
 **Attachments:** extensions pdf, jpg, jpeg, png, gif, webp, heic, docx, xlsx, pptx, doc, xls, ppt, txt, csv, ics, zip; 20 MB per file, 25 MB and 10 files per message. Files are held in memory for 1 hour and are lost on restart. To check what was sent, find the message in Sent with `search_messages` and open it with `read_message`: it lists the attachments.
 

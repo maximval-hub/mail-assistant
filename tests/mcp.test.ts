@@ -33,6 +33,10 @@ function fake() {
       return { targetFolder: target, moved: uids.filter(u => u === 7).map(uid => ({ uid, newUid: 51 })), notFound: uids.filter(u => u !== 7) };
     },
     async setFlags(_folder, uids) { return { updated: uids, notFound: [] }; },
+    async deleteFolder(path) {
+      if (path === "finance") throw new Error("FOLDER_NOT_EMPTY");
+      return path === "Empty" ? { path } : null;
+    },
     async createFolder(path) { return { path, created: true }; },
     async send(_m: Outgoing) { calls.send++; calls.sent.push(_m); if (failSend) throw new Error("boom smtp.secret.host"); return { messageId: "<x@example.com>", accepted: ["a@b.c"], rejected: [], savedToSent: true }; },
   };
@@ -80,7 +84,7 @@ test("send_message is not exposed unless MAIL_SENDING_ENABLED=true", async () =>
   try {
     const names = (r: any) => r.json.result.tools.map((x: any) => x.name);
     assert.deepEqual(names(await off.rpc("tools/list")), ["get_access", "list_folders", "search_messages", "read_message", "create_draft", "trash_message", "move_message",
-      "download_attachment", "prepare_attachment", "request_upload_link", "get_uploads", "move_messages", "mark_messages", "create_folder"]);
+      "download_attachment", "prepare_attachment", "request_upload_link", "get_uploads", "move_messages", "mark_messages", "create_folder", "delete_folder"]);
     assert.ok(names(await on.rpc("tools/list")).includes("send_message"));
     assert.equal((await off.call("send_message", { ...msg, digest: "a".repeat(64), userRequestId: "u1" })).body.error, "UNKNOWN_TOOL");
     assert.equal(off.calls.send, 0);
@@ -264,4 +268,14 @@ test("Unipile with attachments posts multipart without a hand-set Content-Type",
     assert.deepEqual(JSON.parse(form.get("to") as string), [{ identifier: "a@b.c" }]);
     assert.equal((form.get("attachments") as File).name, "a.pdf");
   } finally { globalThis.fetch = real; }
+});
+
+test("delete_folder reports deleted, missing and refused folders", async () => {
+  const t = await boot(env());
+  try {
+    assert.deepEqual((await t.call("delete_folder", { path: "Empty" })).body, { deleted: true, path: "Empty" });
+    assert.equal((await t.call("delete_folder", { path: "finance" })).body.error, "FOLDER_NOT_EMPTY");
+    assert.equal((await t.call("delete_folder", { path: "nope" })).body.error, "FOLDER_NOT_FOUND");
+    assert.equal((await t.call("delete_folder", { path: "*" })).body.error, "INVALID_PATH");
+  } finally { t.close(); }
 });
