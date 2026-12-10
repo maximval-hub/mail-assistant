@@ -279,3 +279,13 @@ test("delete_folder reports deleted, missing and refused folders", async () => {
     assert.equal((await t.call("delete_folder", { path: "*" })).body.error, "INVALID_PATH");
   } finally { t.close(); }
 });
+
+test("registrar compatibility: preflight needs no key, a lone or wildcard Accept works", async () => {
+  const t = await boot(env());
+  try {
+    const o = await fetch(t.base + "/mcp", { method: "OPTIONS", headers: { Origin: "https://www.genspark.ai", "Access-Control-Request-Method": "POST" } });
+    assert.equal(o.status, 204); assert.equal(o.headers.get("access-control-allow-origin"), "*");
+    assert.equal((await t.rpc("tools/list", {}, { "x-api-key": TOKEN, Accept: "text/event-stream" })).status, 200);
+    assert.equal((await t.rpc("tools/list", {}, { "x-api-key": TOKEN, Accept: "*/*" })).status, 200);
+  } finally { t.close(); }
+});

@@ -16,7 +16,9 @@ export function createApp(env: NodeJS.ProcessEnv, backend: MailBackend) {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
-  app.use(helmet());
+  // Cross-origin JSON is served on purpose: a connector registered from a browser
+  // must be able to read /mcp. Default same-origin policy blocks that read.
+  app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
   // Health check touches nothing external: a mail-provider outage must not restart the service.
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   const ctx = setupMcp(app, env, backend, settingsFromEnv(env));
