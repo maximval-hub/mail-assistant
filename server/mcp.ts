@@ -370,6 +370,27 @@ export function setupMcp(app: Express, env: NodeJS.ProcessEnv, backend: MailBack
   });
   // No OAuth: answer discovery with JSON 404.
   app.use("/.well-known", (_req, res) => res.status(404).json({ error: "NOT_FOUND" }));
+  // CORS and preflight come before authentication: a browser sends OPTIONS without
+  // any credential, so answering it with 401 breaks registration before it starts.
+  app.use("/mcp", (req: Request, res: Response, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers",
+      "content-type, accept, authorization, x-api-key, mcp-protocol-version, mcp-session-id, last-event-id");
+    res.setHeader("Access-Control-Expose-Headers", "mcp-session-id, mcp-protocol-version");
+    res.setHeader("Access-Control-Max-Age", "86400");
+    if (req.method === "OPTIONS") return res.status(204).end();
+    next();
+  });
+  // Registrars probe with different Accept values (some send only one media type,
+  // some send */*). The transport rejects anything but the pair, so normalise it.
+  app.use("/mcp", (req: Request, _res: Response, next) => {
+    const accept = String(req.headers.accept || "");
+    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+      req.headers.accept = "application/json, text/event-stream";
+    }
+    next();
+  });
   app.use("/mcp", rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false,
     keyGenerator: () => "mcp", message: { jsonrpc: "2.0", error: { code: -32000, message: "RATE_LIMIT" }, id: null } }));
   app.use("/mcp", (req, res, next) => {
